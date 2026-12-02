@@ -2,8 +2,9 @@ import type { Pool, PoolClient } from 'pg';
 import { assert, ref, sha256, type StoredEvent, type TaskPartition, type TaskThread, type QueryAssignment } from '../contracts.js';
 import { eventFromRow, eventSelect, eventDescriptorSelect } from '../read.js';
 import { snapshotEvents, type ExtractionRequest } from './snapshot.js';
-import { validatePartition, type ChatModel } from './model.js';
+import { validatePartition, type ChatModel, type RecordUsage } from './model.js';
 import { validateMemoryDocument } from './memory-output.js';
+import { reviewWiki } from './wiki-review.js';
 import { candidateEvents } from './candidates.js';
 import { configuredBudget, hardInput, pack, type RequestBudget } from './budget.js';
 export { candidateEvents, candidateGroups } from './candidates.js';
@@ -28,7 +29,8 @@ export class MemoryRunner {
   private cursor = new Map<string, string>();
   private readonly config: PipelineConfig;
   private readonly tokens: RequestBudget;
-  constructor(private pool: Pool, private model: ChatModel | undefined, config?: Partial<PipelineConfig>, tokens?: RequestBudget) {
+  constructor(private pool: Pool, private model: ChatModel | undefined, config?: Partial<PipelineConfig>, tokens?: RequestBudget,
+    private readonly experiments: { review?: boolean } = {}) {
     this.config = { ...defaultPipelineConfig, ...config };
     this.tokens = tokens ?? configuredBudget();
     assert(Object.values(this.config).every(n => Number.isSafeInteger(n) && n > 0), 'invalid pipeline concurrency');
@@ -212,8 +214,14 @@ export class MemoryRunner {
       const events = await this.events(task.project_id, task.input_refs);
       assert(events.length === task.input_refs.length, 'snapshot event missing');
       assert(this.cost('stage2', events, task.task_thread, task.assignments) <= Math.min(this.tokens.stage2, hardInput(this.tokens)), 'deferred_oversize:stage2');
-      const output = await this.model!.memory!(task.task_thread, task.assignments, events);
-      const { markdown } = validateMemoryDocument(output);
+      const model = this.model!;
+      const generate = async (onUsage?: RecordUsage) => {
+        const output = await model.memory!(task.task_thread, task.assignments, events, onUsage);
+        return validateMemoryDocument(output).markdown.trim();
+      };
+      const markdown = this.experiments.review
+        ? await reviewWiki(this.pool, model, task.project_id, task.id, events, this.tokens, generate)
+        : await generate();
       const c = await this.pool.connect();
       try {
         await c.query('begin');

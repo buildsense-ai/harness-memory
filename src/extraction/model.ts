@@ -14,9 +14,13 @@ import {
 import { bisect, completeSelection, toolPairs } from "./chunk.js";
 import { appendOutputRetry, isObject, readToolOutput, requireValid, schemaIssues, type OutputIssue } from "./output.js";
 
+export interface ExperimentRequest { name: string; prompt: string; payload: unknown; maxOutputTokens: number }
+export type RecordUsage = (receipt: unknown) => Promise<void>;
+
 export interface ChatModel {
   inputTokens?(stage: 'stage1' | 'stage2', events: StoredEvent[], thread?: TaskThread, assignments?: QueryAssignment[]): number;
-  memory?(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[]): Promise<{ markdown: string }>;
+  memory?(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[], onUsage?: RecordUsage): Promise<{ markdown: string }>;
+  experiment?(request: ExperimentRequest, onUsage?: RecordUsage): Promise<unknown>;
   partition(events: StoredEvent[]): Promise<TaskPartition>;
   select(
     thread: TaskThread,
@@ -391,7 +395,7 @@ export class CompatibleChatModel implements ChatModel {
     return this.tokenBudget.count(JSON.stringify({ messages: [{ role: 'system', content: sourcePrompt(prompt) }, { role: 'user', content: JSON.stringify(payload) }], tools: [tool] })) + 2048;
   }
 
-  private async ask<T>(payload: unknown, prompt: string, tool: any, validate: (value: T) => void, effort: "max" | "high" = "max"): Promise<T> {
+  private async ask<T>(payload: unknown, prompt: string, tool: any, validate: (value: T) => void, effort: "max" | "high" = "max", onUsage?: RecordUsage): Promise<T> {
     const messages: any[] = [
       { role: "system", content: sourcePrompt(prompt) },
       { role: "user", content: JSON.stringify(payload) },
@@ -399,13 +403,14 @@ export class CompatibleChatModel implements ChatModel {
     for (let attempt = 0; attempt < 3; attempt++) {
       const tokens = this.tokenBudget.count(JSON.stringify({ messages, tools: [tool] })) + 2048;
       if (tokens + this.config.maxOutputTokens + this.tokenBudget.margin > this.tokenBudget.context) throw new ContextTooLong();
-      const response = await fetchModel(this.config.baseUrl.replace(/\/$/, "") + "/chat/completions", {
+      const response = await (onUsage ? fetch : fetchModel)(this.config.baseUrl.replace(/\/$/, "") + "/chat/completions", {
         method: "POST",
         headers: { authorization: "Bearer " + this.config.key, "content-type": "application/json" },
         body: JSON.stringify({ model: this.config.model, thinking: { type: "enabled" }, reasoning_effort: effort, messages, tools: [tool], max_tokens: this.config.maxOutputTokens }),
         signal: AbortSignal.timeout(900000),
       });
       const data = (await response.json()) as any;
+      await onUsage?.({ http: response.status, model: data.model ?? this.config.model, usage: data.usage ?? null });
       if (!response.ok) {
         const info = JSON.stringify(data.error ?? {});
         if ([400, 413].includes(response.status) && /context_length_exceeded|maximum context length|input.*exceeds.*limit|prompt.*too long/i.test(info)) throw new ContextTooLong();
@@ -423,6 +428,26 @@ export class CompatibleChatModel implements ChatModel {
     throw Error("model output retry exhausted");
   }
 
+  async experiment(request: ExperimentRequest, onUsage?: RecordUsage) {
+    const { name, prompt, payload } = request;
+    const maxTokens = Math.min(request.maxOutputTokens, this.config.maxOutputTokens);
+    const messages = [{ role: 'system', content: sourcePrompt(prompt) }, { role: 'user', content: JSON.stringify(payload) }];
+    const tools = [{ type: 'function', function: { name, parameters: { type: 'object', additionalProperties: true } } }];
+    const tokens = this.tokenBudget.count(JSON.stringify({ messages, tools })) + 2048;
+    if (tokens + maxTokens + this.tokenBudget.margin > this.tokenBudget.context) throw new ContextTooLong();
+    const response = await fetch(this.config.baseUrl.replace(/\/$/, '') + '/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + this.config.key, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: this.config.model, thinking: { type: 'disabled' }, messages, tools,
+        tool_choice: { type: 'function', function: { name } }, max_tokens: maxTokens }),
+      signal: AbortSignal.timeout(120000),
+    });
+    const data = await response.json() as any;
+    await onUsage?.({ http: response.status, model: data.model ?? this.config.model, usage: data.usage ?? null });
+    if (!response.ok) throw new Error('experiment model request failed: HTTP ' + response.status);
+    return readToolOutput(data, name);
+  }
+
   async partition(events: StoredEvent[]) {
     const payload = partitionPayload(events);
     return this.ask<TaskPartition>(payload, memoryPartitionPrompt, partitionTool, (value) => {
@@ -431,8 +456,8 @@ export class CompatibleChatModel implements ChatModel {
     });
   }
 
-  async memory(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[]) {
-    return this.ask<{ markdown: string }>({ task_thread: thread, query_assignments: assignments, candidate_events: inputView(events) }, wikiPrompt(this.config.wikiPromptVersion), memoryTool, value => { validateMemoryDocument(value); }, "high");
+  async memory(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[], onUsage?: RecordUsage) {
+    return this.ask<{ markdown: string }>({ task_thread: thread, query_assignments: assignments, candidate_events: inputView(events) }, wikiPrompt(this.config.wikiPromptVersion), memoryTool, value => { validateMemoryDocument(value); }, "high", onUsage);
   }
 
   async select(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[]) {

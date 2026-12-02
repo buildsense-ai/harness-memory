@@ -32,6 +32,7 @@ export async function buildApp({
   model,
   budget = 65536,
   pipeline,
+  experiments = {},
   botUploadProject = 'prj_bot_uploads',
   identifyBot = identifyCatsCompanyBot,
   catscoRead,
@@ -40,6 +41,7 @@ export async function buildApp({
   model?: ChatModel;
   budget?: number;
   pipeline?: Partial<PipelineConfig>;
+  experiments?: { review?: boolean };
   botUploadProject?: string;
   catscoRead?: { token: string };
   identifyBot?: IdentifyBot;
@@ -50,7 +52,7 @@ export async function buildApp({
   app.get("/workbench-overrides.css", async (_request, reply) => reply.type("text/css; charset=utf-8").send(WORKBENCH_OVERRIDES_CSS));
   app.get("/workbench.js", async (_request, reply) => reply.type("text/javascript; charset=utf-8").send(WORKBENCH_JS));
   const runner = new ExtractionRunner(pool, model, budget);
-  const memory = new MemoryRunner(pool, model, pipeline);
+  const memory = new MemoryRunner(pool, model, pipeline, undefined, experiments);
   const planner = new IngestionPlanner(pool, memory, model);
   app.addHook("onReady", async () => { await memory.initialize(); planner.start(); });
   app.addHook("onClose", async () => { await planner.close(); await memory.close(); await runner.wait(); });
