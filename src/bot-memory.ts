@@ -1,9 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import type { Pool, QueryResult } from 'pg';
-import { assert, HttpError, ref } from './contracts.js';
+import { assert, HttpError, ref, sha256 } from './contracts.js';
 import { isObject } from './extraction/output.js';
 import { formatMemoryDocument } from './memories.js';
 import { readReference } from './read.js';
+import { expandWikiRelations } from './wiki-relations.js';
 
 const snippetLimit = 10;
 const resultLimit = 30;
@@ -57,13 +58,21 @@ function matchSnippet(markdown: string, keywords: string[]) {
 }
 
 type SearchRow = { id: string; title: string; markdown: string; matched: string[] };
+type BotMemoryOptions = {
+  collectRelations?: boolean;
+  expandRelations?: boolean;
+  readCards?: (project: string, wikiId: string, markdown: string) => Promise<unknown[]>;
+};
 
-async function search(pool: Pool, project: string, bot: string, keywords: string[]) {
+async function search(pool: Pool, project: string, bot: string, keywords: string[], options: BotMemoryOptions) {
+  const retrieval_id = ref('ret');
+  let related: Awaited<ReturnType<typeof expandWikiRelations>> = [];
   const client = await pool.connect();
   let result: QueryResult<SearchRow>;
   let discardConnection = false;
   try {
-    await client.query('BEGIN READ ONLY');
+    const snapshot = options.expandRelations ? ' ISOLATION LEVEL REPEATABLE READ' : '';
+    await client.query('BEGIN' + snapshot + (options.collectRelations ? '' : ' READ ONLY'));
     await client.query("SET LOCAL statement_timeout = '10s'");
     result = await client.query<SearchRow>(`
       with wiki as (
@@ -82,6 +91,16 @@ async function search(pool: Pool, project: string, bot: string, keywords: string
       where hit.matched is not null
       order by cardinality(hit.matched) desc,hit.title_hits desc,wiki.created_at desc,wiki.id
       limit $4`, [project, bot, keywords, resultLimit + 1]);
+    const seeds = result.rows.slice(0, resultLimit);
+    if (options.expandRelations) {
+      related = await expandWikiRelations(client, project, bot, seeds.map(row => row.id), resultLimit - seeds.length);
+    }
+    if (options.collectRelations) {
+      const hits = seeds.map((row, rank) => ({ wiki_id: row.id, version: sha256(row.markdown), has_snippet: rank < snippetLimit }));
+      hits.push(...related.map(row => ({ wiki_id: row.id, version: row.version, has_snippet: false })));
+      await client.query('insert into wiki_search_receipts(project_id,retrieval_id,bot_uid,results) values($1,$2,$3,$4)',
+        [project, retrieval_id, bot, JSON.stringify(hits)]);
+    }
     await client.query('COMMIT');
   } catch (error) {
     try {
@@ -106,7 +125,9 @@ async function search(pool: Pool, project: string, bot: string, keywords: string
     };
     return rank < snippetLimit ? { ...item, snippet: matchSnippet(row.markdown, row.matched) } : item;
   });
-  return { retrieval_id: ref('ret'), items, has_more: rows.length > resultLimit };
+  const expanded = related.map(row => ({ wiki_id: row.id, title: row.title, matched_keywords: [], matched_keyword_count: 0,
+    via: { wiki_id: row.via_id, kind: row.kind, reason: row.reason, ...(row.correction ? { correction: row.correction } : {}) } }));
+  return { retrieval_id, items: [...items, ...expanded], has_more: rows.length > resultLimit };
 }
 
 async function findWiki(pool: Pool, project: string, bot: string, id: string) {
@@ -139,7 +160,7 @@ export const identifyCatsCompanyBot: IdentifyBot = async authorization => {
   return uid;
 };
 
-export async function registerBotMemory(app: FastifyInstance, pool: Pool, project: string, identifyBot: IdentifyBot) {
+export async function registerBotMemory(app: FastifyInstance, pool: Pool, project: string, identifyBot: IdentifyBot, options: BotMemoryOptions = {}) {
   await app.register(async api => {
     api.decorateRequest('memoryBotUid', '');
     api.addHook('onRequest', async (request, reply) => {
@@ -149,10 +170,11 @@ export async function registerBotMemory(app: FastifyInstance, pool: Pool, projec
       request.setDecorator('memoryBotUid', await identifyBot(authorization));
     });
     api.post('/search', { bodyLimit: 24 * 1024 }, async request =>
-      search(pool, project, request.getDecorator<string>('memoryBotUid'), searchKeywords(request.body)));
+      search(pool, project, request.getDecorator<string>('memoryBotUid'), searchKeywords(request.body), options));
     api.get<{ Params: { id: string } }>('/wikis/:id', async request => {
-      const { memory_id: wiki_id, markdown, source_refs } = formatMemoryDocument(
-        await findWiki(pool, project, request.getDecorator<string>('memoryBotUid'), request.params.id));
+      const wiki = await findWiki(pool, project, request.getDecorator<string>('memoryBotUid'), request.params.id);
+      const { memory_id: wiki_id, markdown, source_refs } = formatMemoryDocument(wiki);
+      if (options.readCards) return { wiki_id, markdown, source_refs, feynman_cards: await options.readCards(project, wiki_id, wiki.markdown) };
       return { wiki_id, markdown, source_refs };
     });
     api.post<{ Params: { id: string } }>('/wikis/:id/source', { bodyLimit: 4096 }, async request => {

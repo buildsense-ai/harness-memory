@@ -63,6 +63,43 @@ Unknown or foreign Wikis and mismatched Episode references return 404. A missing
 
 Remote clients use HTTPS through the optional Bot read ingress in [Public upload ingress](public-upload.md#optional-bot-memory-reads).
 
+### Experimental Wiki features
+
+The server defaults to the existing Wiki prompt and disables the experimental workers and read fields. Configure them independently.
+
+| Environment setting | Effect |
+|---|---|
+| `MEMORY_WIKI_PROMPT=v2` | Selects the shorter task-record prompt for Stage 2 generation and request sizing. `v1` is the default. With review disabled, published V2 Wikis retain body length, its unit and provider usage in `memory_documents.generation_metrics`. |
+| `MEMORY_WIKI_REVIEW=true` | Runs a separate evidence review before publication. Only passing documents are published. Candidate Markdown, coverage, verdict and separate model receipts are kept in `wiki_reviews`. Review input uses zero-based Episode ordinals. An incomplete input cannot receive a final pass. |
+| `MEMORY_FEYNMAN=true` | Schedules experience-card generation after Wiki publication. Each card must cite exact Episode text and pass a separate review. Generation and review receipts are stored separately in `feynman_jobs`. |
+| `MEMORY_FEYNMAN_READ=true` | Adds `feynman_cards` to Bot Wiki open responses and enables `GET /v1/memories/:id/feynman` for project keys. Cards follow the Wiki's read authorization. The array can be empty. |
+| `MEMORY_WIKI_RELATIONS=true` | Stores Bot search results for delivery attribution and schedules evidence comparisons for eligible new Wikis. |
+| `MEMORY_WIKI_RELATIONS_READ=true` | Expands keyword seeds by one stored relation hop within the existing 30-result cap. Correction links from older seeds take priority. |
+
+With card generation enabled, project keys can queue a new attempt for a Wiki using `POST /v1/memories/:id/feynman/replay`. A pending or unresolved attempt returns 409. The ledger preserves previous attempts. Card evidence includes `event_ref` and `quote`. Open the Wiki's Episode to read the original context.
+
+For relation attribution, a search result or Wiki open alone establishes a candidate. The XiaoBa uploader must preserve a `wiki_memory_delivered` event inside the native v1 transcript envelope when the main Agent actually receives the content. Emit it in the same stream, session and run after the corresponding `input_consumed` and before a subsequent recorded event. The delivery is tied to the selected query in the new Wiki's frozen Episode. The uploader must use the original `retrieval_id`, the delivered `wiki_id`, the local input event ID and the main Agent's model call number.
+
+```json
+{
+  "type": "wiki_memory_delivered",
+  "input_consumed_event_id": "input-consumed-event-id",
+  "model_call": 2,
+  "delivery": "branch",
+  "wiki_refs": [{
+    "wiki_id": "mem_00000000-0000-0000-0000-000000000001",
+    "retrieval_id": "ret_00000000-0000-0000-0000-000000000002",
+    "evidence_level": "wiki_body"
+  }]
+}
+```
+
+Use `delivery: "direct"` for a directly delivered search result and `evidence_level: "search_snippet"` when the main Agent received the inline search snippet. A Branch response that remained in Branch, a reset before injection, and unstructured historical references provide no delivery attribution. The Harness contract can be replayed with synthetic receipt events. Older XiaoBa logs that lack them need an uploader update for live attribution.
+
+Comparison uses up to six delivered older Wikis from the same Bot and project, with exact Wiki fingerprints and original Episode locations. A successful comparison can store up to three edges from new to old: `supplements`, `corrects`, or `continues`. A correction records the superseded conclusion and its scope. Unknown request outcomes stay pending reconciliation.
+
+Expanded search items retain the original item fields and add `via: {wiki_id, kind, reason, correction?}`. `via.wiki_id` identifies the seed. Expansion uses spare result slots, returns at most three distinct related Wikis, skips stale versions, and applies the same Bot and project checks as a keyword hit. `has_more` still describes keyword matches. Opening an expanded Wiki uses the usual Wiki route and its own Episode reference.
+
 ### Project-key search
 
 `POST /v1/memories/search` requires the same Bearer Key used to upload the source logs. This first version preserves one Key per project: other Keys' data, even with identical source names or known references, is inaccessible.

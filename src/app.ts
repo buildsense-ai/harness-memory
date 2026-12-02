@@ -1,6 +1,7 @@
 import { searchMemories } from "./memories.js";
 import { MemoryRunner } from "./extraction/memory-runner.js";
 import { processFeynman, queueFeynmanReplay, readFeynmanCards } from './extraction/feynman.js';
+import { processWikiRelations } from './wiki-relations.js';
 import { IngestionPlanner } from './ingestion-planner.js';
 import { registerManifest } from './ingestion/manifests.js';
 import { isObject } from './extraction/output.js';
@@ -42,7 +43,7 @@ export async function buildApp({
   model?: ChatModel;
   budget?: number;
   pipeline?: Partial<PipelineConfig>;
-  experiments?: { review?: boolean; feynman?: boolean; readCards?: boolean };
+  experiments?: { review?: boolean; feynman?: boolean; readCards?: boolean; collectRelations?: boolean; expandRelations?: boolean };
   botUploadProject?: string;
   catscoRead?: { token: string };
   identifyBot?: IdentifyBot;
@@ -56,23 +57,30 @@ export async function buildApp({
   const memory = new MemoryRunner(pool, model, pipeline, undefined, experiments);
   const planner = new IngestionPlanner(pool, memory, model);
   let timer: ReturnType<typeof setInterval> | undefined;
-  let background: Promise<void> | undefined;
+  const active = new Map<() => Promise<boolean>, Promise<void>>();
   app.addHook('onReady', async () => {
     await memory.initialize();
     planner.start();
-    if (experiments.feynman && model?.experiment) {
-      timer = setInterval(() => {
-        if (background) return;
-        background = processFeynman(pool, model).then(() => {}).catch(error => {
-          app.log.error(error, 'Feynman worker failed');
-        }).finally(() => { background = undefined; });
-      }, 1000);
-      timer.unref();
+    if (model?.experiment) {
+      const workers: (() => Promise<boolean>)[] = [];
+      if (experiments.feynman) workers.push(() => processFeynman(pool, model));
+      if (experiments.collectRelations) workers.push(() => processWikiRelations(pool, model));
+      if (workers.length) {
+        timer = setInterval(() => {
+          for (const worker of workers) {
+            if (active.has(worker)) continue;
+            active.set(worker, worker().then(() => {}).catch(error => {
+              app.log.error(error, 'Memory experiment worker failed');
+            }).finally(() => { active.delete(worker); }));
+          }
+        }, 1000);
+        timer.unref();
+      }
     }
   });
   app.addHook('onClose', async () => {
     if (timer) clearInterval(timer);
-    await background;
+    await Promise.all(active.values());
     await planner.close();
     await memory.close();
     await runner.wait();
@@ -89,7 +97,11 @@ export async function buildApp({
     return { ok: true };
   });
   await registerBotIngestion(app, pool, botUploadProject);
-  await registerBotMemory(app, pool, botUploadProject, identifyBot);
+  await registerBotMemory(app, pool, botUploadProject, identifyBot, {
+    collectRelations: experiments.collectRelations,
+    expandRelations: experiments.expandRelations,
+    readCards: experiments.readCards ? (project, id, markdown) => readFeynmanCards(pool, project, id, markdown) : undefined,
+  });
   if (catscoRead?.token) registerCatscoMemory(app, pool, botUploadProject, catscoRead.token);
   await app.register(
     async (api) => {

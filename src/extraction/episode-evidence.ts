@@ -21,8 +21,11 @@ export function episodeEvidence(events: StoredEvent[], maxBytes = 64 * 1024) {
     basis: sha256(JSON.stringify(originals)),
   };
 
-  // Keep task prompts and the latest results first. Restore episode order in the request.
-  const ranked = [...originals].reverse().sort((a, b) => priority(a.kind) - priority(b.kind));
+  // Keep task prompts, recent results and neighboring context. Send excerpts in Episode order.
+  const priorities = originals.map(entry => priority(entry.kind));
+  const rank = (ordinal: number) => Math.min(priorities[ordinal],
+    (priorities[ordinal - 1] ?? 4) + 2, (priorities[ordinal + 1] ?? 4) + 2);
+  const ranked = [...originals].reverse().sort((a, b) => rank(a.ordinal) - rank(b.ordinal));
   const excerpts: EvidenceExcerpt[] = [];
   let used = 2;
   for (const entry of ranked) {
@@ -33,15 +36,24 @@ export function episodeEvidence(events: StoredEvent[], maxBytes = 64 * 1024) {
     excerpts.push(excerpt);
     used += bytes;
   }
+  excerpts.sort((a, b) => a.ordinal - b.ordinal);
+  const omittedRanges: [number, number][] = [];
+  let next = 0;
+  for (const { ordinal } of excerpts) {
+    if (next < ordinal) omittedRanges.push([next, ordinal - 1]);
+    next = ordinal + 1;
+  }
+  if (next < originals.length) omittedRanges.push([next, originals.length - 1]);
   return {
-    excerpts: excerpts.sort((a, b) => a.ordinal - b.ordinal),
-    coverage: { event_count: originals.length, omitted: originals.length - excerpts.length, truncated: excerpts.filter(e => e.truncated).length },
+    excerpts,
+    coverage: { event_count: originals.length, omitted: originals.length - excerpts.length,
+      truncated: excerpts.filter(e => e.truncated).length, omitted_ordinal_ranges: omittedRanges },
     basis: sha256(JSON.stringify(originals)),
   };
 }
 
 function priority(kind: EvidenceExcerpt['kind']) {
-  return kind === 'query' ? 0 : kind === 'tool_result' ? 1 : 2;
+  return kind === 'query' ? 0 : kind === 'tool_result' ? 1 : 4;
 }
 
 export function excerptQuotes(value: unknown, excerpts: EvidenceExcerpt[], min: number, max: number): EvidenceQuote[] {

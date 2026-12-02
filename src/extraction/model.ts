@@ -18,6 +18,7 @@ export interface ExperimentRequest { name: string; prompt: string; payload: unkn
 export type RecordUsage = (receipt: unknown) => Promise<void>;
 
 export interface ChatModel {
+  readonly wikiPromptVersion?: WikiPromptVersion;
   inputTokens?(stage: 'stage1' | 'stage2', events: StoredEvent[], thread?: TaskThread, assignments?: QueryAssignment[]): number;
   memory?(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[], onUsage?: RecordUsage): Promise<{ markdown: string }>;
   experiment?(request: ExperimentRequest, onUsage?: RecordUsage): Promise<unknown>;
@@ -387,6 +388,8 @@ export class CompatibleChatModel implements ChatModel {
     private config: { baseUrl: string; key: string; model: string; maxOutputTokens: number; wikiPromptVersion?: WikiPromptVersion },
     budget?: RequestBudget,
   ) { this.tokenBudget = budget ?? configuredBudget(); }
+
+  get wikiPromptVersion(): WikiPromptVersion { return this.config.wikiPromptVersion ?? 'v1'; }
 
   inputTokens(stage: 'stage1' | 'stage2', events: StoredEvent[], thread?: TaskThread, assignments: QueryAssignment[] = []) {
     const payload = stage === 'stage1' ? partitionPayload(events) : { task_thread: thread, query_assignments: assignments, candidate_events: inputView(events) };

@@ -6,6 +6,7 @@ import { validatePartition, type ChatModel, type RecordUsage } from './model.js'
 import { validateMemoryDocument } from './memory-output.js';
 import { reviewWiki } from './wiki-review.js';
 import { enqueueFeynman } from './feynman.js';
+import { enqueueWikiRelations } from '../wiki-relations.js';
 import { candidateEvents } from './candidates.js';
 import { configuredBudget, hardInput, pack, type RequestBudget } from './budget.js';
 export { candidateEvents, candidateGroups } from './candidates.js';
@@ -31,7 +32,7 @@ export class MemoryRunner {
   private readonly config: PipelineConfig;
   private readonly tokens: RequestBudget;
   constructor(private pool: Pool, private model: ChatModel | undefined, config?: Partial<PipelineConfig>, tokens?: RequestBudget,
-    private readonly experiments: { review?: boolean; feynman?: boolean } = {}) {
+    private readonly experiments: { review?: boolean; feynman?: boolean; collectRelations?: boolean } = {}) {
     this.config = { ...defaultPipelineConfig, ...config };
     this.tokens = tokens ?? configuredBudget();
     assert(Object.values(this.config).every(n => Number.isSafeInteger(n) && n > 0), 'invalid pipeline concurrency');
@@ -216,13 +217,17 @@ export class MemoryRunner {
       assert(events.length === task.input_refs.length, 'snapshot event missing');
       assert(this.cost('stage2', events, task.task_thread, task.assignments) <= Math.min(this.tokens.stage2, hardInput(this.tokens)), 'deferred_oversize:stage2');
       const model = this.model!;
+      const measure = model.wikiPromptVersion === 'v2' && !this.experiments.review;
+      const receipts: unknown[] = [];
       const generate = async (onUsage?: RecordUsage) => {
         const output = await model.memory!(task.task_thread, task.assignments, events, onUsage);
         return validateMemoryDocument(output).markdown.trim();
       };
       const markdown = this.experiments.review
         ? await reviewWiki(this.pool, model, task.project_id, task.id, events, this.tokens, generate)
-        : await generate();
+        : await generate(measure ? async receipt => { receipts.push(receipt); } : undefined);
+      const metrics = measure ? JSON.stringify({ prompt_version: 'v2', markdown_units: this.tokens.count(markdown),
+        unit_method: this.tokens.method, generation_receipts: receipts }) : null;
       const c = await this.pool.connect();
       try {
         await c.query('begin');
@@ -232,8 +237,10 @@ export class MemoryRunner {
           await c.query("insert into episodes(id,project_id,run_id,goal,chunk_id,thread_id,task_thread) values($1,$2,$3,$4,$5,$6,$7)", [ep, task.project_id, task.run_id, JSON.stringify({ description: task.task_thread.desired_outcome }), 'part-' + task.part_index, task.thread_id, JSON.stringify(task.task_thread)]);
           for (const [i, e] of events.entries()) await c.query('insert into episode_events(project_id,episode_id,event_id,ordinal) values($1,$2,$3,$4)', [task.project_id, ep, e.ref, i]);
           const wikiId = ref('mem');
-          await c.query('insert into memory_documents(id,project_id,run_id,thread_id,episode_id,markdown,part_index) values($1,$2,$3,$4,$5,$6,$7)', [wikiId, task.project_id, task.run_id, task.thread_id, ep, markdown, task.part_index]);
+          await c.query(`insert into memory_documents(id,project_id,run_id,thread_id,episode_id,markdown,part_index,generation_metrics)
+            values($1,$2,$3,$4,$5,$6,$7,$8)`, [wikiId, task.project_id, task.run_id, task.thread_id, ep, markdown, task.part_index, metrics]);
           if (this.experiments.feynman) await enqueueFeynman(c, task.project_id, wikiId, markdown);
+          if (this.experiments.collectRelations) await enqueueWikiRelations(c, task.project_id, wikiId, markdown);
         }
         await c.query("update memory_tasks set status='completed',error=null where id=$1", [task.id]);
         await c.query('commit');

@@ -15,3 +15,6 @@ CREATE TABLE IF NOT EXISTS wiki_reviews (
   finished_at timestamptz,
   PRIMARY KEY (project_id, task_id)
 );
+
+ALTER TABLE wiki_reviews ADD COLUMN IF NOT EXISTS prompt_version text NOT NULL DEFAULT 'v1';
+ALTER TABLE memory_documents ADD COLUMN IF NOT EXISTS generation_metrics jsonb;

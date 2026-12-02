@@ -40,22 +40,24 @@ export async function reviewWiki(
   assert(model.experiment, 'Wiki review model unavailable');
   const evidence = episodeEvidence(events);
   const key = [project, taskId];
-  const prior = (await pool.query<{ status: string; markdown: string; content_sha256: string; evidence_sha256: string }>(
-    'select status,markdown,content_sha256,evidence_sha256 from wiki_reviews where project_id=$1 and task_id=$2', key,
+  const promptVersion = model.wikiPromptVersion ?? 'v1';
+  const prior = (await pool.query<{ status: string; markdown: string; content_sha256: string; evidence_sha256: string; prompt_version: string }>(
+    'select status,markdown,content_sha256,evidence_sha256,prompt_version from wiki_reviews where project_id=$1 and task_id=$2', key,
   )).rows[0];
   if (prior) {
     assert(prior.status === 'passed', 'wiki_review_' + prior.status);
-    assert(prior.evidence_sha256 === evidence.basis && prior.content_sha256 === sha256(prior.markdown), 'Wiki review basis changed');
+    assert(prior.prompt_version === promptVersion && prior.evidence_sha256 === evidence.basis &&
+      prior.content_sha256 === sha256(prior.markdown), 'Wiki review basis changed');
     return prior.markdown;
   }
 
   const generationReceipts: unknown[] = [];
   const markdown = await generate(async usage => { generationReceipts.push(usage); });
   const inserted = await pool.query(`insert into wiki_reviews
-    (project_id,task_id,content_sha256,markdown,markdown_units,unit_method,evidence_sha256,coverage,generation_receipts,status)
-    values($1,$2,$3,$4,$5,$6,$7,$8,$9,'started') on conflict do nothing`,
+    (project_id,task_id,content_sha256,markdown,markdown_units,unit_method,evidence_sha256,coverage,generation_receipts,prompt_version,status)
+    values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'started') on conflict do nothing`,
   [...key, sha256(markdown), markdown, budget.count(markdown), budget.method, evidence.basis,
-    JSON.stringify(evidence.coverage), JSON.stringify(generationReceipts)]);
+    JSON.stringify(evidence.coverage), JSON.stringify(generationReceipts), promptVersion]);
   assert(inserted.rowCount === 1, 'Wiki review already reserved');
   let result;
   try {

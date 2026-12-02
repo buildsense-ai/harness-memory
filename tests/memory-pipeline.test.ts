@@ -7,6 +7,7 @@ import { projectRecord } from "../src/adapters/index.js";
 import { MemoryRunner } from "../src/extraction/memory-runner.js";
 import { ref } from "../src/contracts.js";
 import type { ChatModel } from "../src/extraction/model.js";
+import { enqueueFeynman, processFeynman, queueFeynmanReplay, readFeynmanCards } from '../src/extraction/feynman.js';
 
 vi.setConfig({ testTimeout: 20000, hookTimeout: 20000 });
 const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
@@ -32,13 +33,13 @@ function batch(messages: any[]) {
     return {offset:start,raw_base64:raw.toString("base64"),events:projectRecord("xiaoba",raw).events.map(({content,text,fidelity,...d})=>d)};
   })};
 }
-async function setup(overrides: Partial<ChatModel> = {}) {
+async function setup(overrides: Partial<ChatModel> = {}, experiments?: Parameters<typeof buildApp>[0]['experiments']) {
   const p=await createProject(pool,"memory-integration"), other=await createProject(pool,"memory-other");
   const partition=vi.fn(async (input:any[])=>{const queries=input.filter(e=>e.kind==="query");return {task_threads:queries.map((_,i)=>thread(i+1)),query_assignments:queries.map((e,i)=>({query_ref:e.ref,thread_ids:["T"+(i+1)],role:"origin" as const})),relations:[]};});
   const memory=vi.fn(async(t:any)=>({markdown:"# "+t.title+"\n\n## 背景\n上传ABC\n\n## 发生了什么\n路径DEF\n"}));
   const select=vi.fn(async()=>{throw Error("legacy selector must never run");});
   const model: ChatModel={partition,memory,select,...overrides};
-  const app=await buildApp({pool,model});apps.push(app);await app.ready();
+  const app=await buildApp({pool,model,experiments});apps.push(app);await app.ready();
   const post=async(url:string,payload:any,key=p.key)=>(await app.inject({method:"POST",url,headers:{authorization:"Bearer "+key},payload}));
   return {p,other,partition,memory,select,model,app,post};
 }
@@ -248,4 +249,94 @@ it("recovers a queued snapshot after restart, reuses the saved partition and pub
   const runner=new MemoryRunner(pool,model);await runner.initialize();await runner.wait();await runner.close();
   expect((await pool.query("select status from extraction_runs where id=$1",[x.run])).rows[0].status).toBe("completed");
   expect(Number((await pool.query("select count(*) n from memory_documents where run_id=$1",[x.run])).rows[0].n)).toBe(2);expect(model.partition).not.toHaveBeenCalled();
+});
+
+it('keeps unsupported and incomplete Wiki drafts in review storage without publishing them', async () => {
+  const scoped = '# 上传服务\n\n工具已验证全部端口。';
+  const supported = '# 耳机需求\n\n助手建议保留地铁需求。';
+  const s = await setup({
+    memory: async (t, _a, _e, receipt) => {
+      await receipt?.({ usage: { prompt_tokens: 42, completion_tokens: 9 } });
+      return { markdown: t.thread_id === 'T1' ? scoped : supported };
+    },
+    experiment: async ({ name, payload }, receipt) => {
+      expect(name).toBe('submit_wiki_review');
+      await receipt?.({ usage: { prompt_tokens: 22, completion_tokens: 5 } });
+      const candidate = payload as { markdown: string; episode_events: { event_ref: string; text: string }[] };
+      if (candidate.markdown === supported) return { status: 'passed', findings: [] };
+      const item = candidate.episode_events.find(event => event.text.includes('端口8460'))!;
+      return { status: 'issues', findings: [{
+        kind: 'condition', wiki_quote: '工具已验证全部端口。', evidence: [{ event_ref: item.event_ref, quote: '端口8460' }],
+        suggestion: '只核对了 8460 端口。',
+      }] };
+    },
+  }, { review: true });
+  const { status } = await uploadAndComplete(s);
+  expect(status.status).toBe('partial');
+  const published = (await pool.query('select markdown from memory_documents where project_id=$1', [s.p.project_id])).rows;
+  expect(published).toEqual([{ markdown: supported }]);
+  const reviews = (await pool.query('select * from wiki_reviews where project_id=$1 order by status', [s.p.project_id])).rows;
+  expect(reviews.map(review => review.status)).toEqual(['issues', 'passed']);
+  expect(reviews[0]).toMatchObject({ markdown: scoped, generation_receipts: [{ usage: { prompt_tokens: 42 } }], review_receipt: { usage: { prompt_tokens: 22 } } });
+});
+
+it('keeps Wiki and card versions separate, rejects forged quotes, and withholds a rejected replay', async () => {
+  const s = await setup({}, { readCards: true });
+  const { status } = await uploadAndComplete(s);
+  const wiki = (await pool.query('select id,episode_id,markdown from memory_documents where project_id=$1 order by thread_id limit 1', [s.p.project_id])).rows[0];
+  expect(status.status).toBe('completed');
+  await enqueueFeynman(pool, s.p.project_id, wiki.id, wiki.markdown);
+  await enqueueFeynman(pool, s.p.project_id, wiki.id, wiki.markdown);
+  let mode: 'accepted' | 'reject' | 'forged' = 'accepted';
+  const experiment = vi.fn<NonNullable<ChatModel['experiment']>>(async ({ name, payload }, receipt) => {
+    await receipt?.({ usage: { prompt_tokens: 21, completion_tokens: 11 } });
+    if (name === 'submit_feynman_review') return { dispositions: [{ index: 0, status: mode === 'reject' ? 'issues' : 'passed', reason: '范围仅限本轮。' }] };
+    const { episode_events } = payload as { episode_events: { event_ref: string; text: string }[] };
+    const item = episode_events.find(event => event.text.includes('端口8460'))!;
+    return { cards: [{ trigger: '上传故障', why: '已有端口实测', action: '按日志核验监听端口', stop: '本轮端口输出可用', boundary: '仅限当前环境',
+      evidence: [{ event_ref: mode === 'forged' ? 'evt_forged' : item.event_ref, quote: '端口8460' }] }] };
+  });
+  const m = { ...s.model, experiment };
+  expect(await processFeynman(pool, m)).toBe(true);
+  expect(await processFeynman(pool, m)).toBe(false);
+  expect(experiment).toHaveBeenCalledTimes(2);
+  expect(await readFeynmanCards(pool, s.p.project_id, wiki.id, wiki.markdown)).toHaveLength(1);
+  expect(await readFeynmanCards(pool, s.other.project_id, wiki.id, wiki.markdown)).toEqual([]);
+  expect(await readFeynmanCards(pool, s.p.project_id, wiki.id, wiki.markdown + 'new version')).toEqual([]);
+  const { event_id } = (await pool.query('select event_id from episode_events where episode_id=$1 order by ordinal limit 1', [wiki.episode_id])).rows[0];
+  const { search_text } = (await pool.query('select search_text from events where id=$1', [event_id])).rows[0];
+  await pool.query('update events set search_text=$2 where id=$1', [event_id, 'changed']);
+  expect(await readFeynmanCards(pool, s.p.project_id, wiki.id)).toEqual([]);
+  const read = (key: string) => s.app.inject({ method: 'GET', url: `/v1/memories/${wiki.id}/feynman`, headers: { authorization: `Bearer ${key}` } });
+  expect((await read(s.p.key)).json().feynman_cards).toEqual([]);
+  expect((await read(s.other.key)).statusCode).toBe(404);
+  await pool.query('update events set search_text=$2 where id=$1', [event_id, search_text]);
+  expect((await read(s.p.key)).json().feynman_cards).toHaveLength(1);
+  mode = 'reject';
+  expect(await queueFeynmanReplay(pool, s.p.project_id, wiki.id)).toMatchObject({ attempt: 2 });
+  expect(await processFeynman(pool, m)).toBe(true);
+  expect(await readFeynmanCards(pool, s.p.project_id, wiki.id)).toEqual([]);
+  mode = 'forged';
+  await queueFeynmanReplay(pool, s.p.project_id, wiki.id);
+  expect(await processFeynman(pool, m)).toBe(true);
+  expect(experiment).toHaveBeenCalledTimes(5);
+  const ledger = (await pool.query('select status, generation_receipt, review_receipt from feynman_jobs where wiki_id=$1 order by attempt', [wiki.id])).rows;
+  expect(ledger.map(row => row.status)).toEqual(['completed', 'rejected', 'invalid']);
+  expect(ledger[2]).toMatchObject({ generation_receipt: { usage: { prompt_tokens: 21 } }, review_receipt: null });
+  expect((await pool.query('select markdown from memory_documents where id=$1', [wiki.id])).rows[0].markdown).toBe(wiki.markdown);
+});
+
+it('records observed V2 Wiki length and provider receipts with the review switch off', async () => {
+  const s = await setup({ wikiPromptVersion: 'v2', memory: async (thread, _assignments, _events, usage) => {
+    await usage?.({ usage: { prompt_tokens: 42, completion_tokens: 9 } });
+    return { markdown: `# ${thread.title}\n\n完整正文。` };
+  } });
+  const { status } = await uploadAndComplete(s);
+  expect(status.status).toBe('completed');
+  const documents = (await pool.query('select generation_metrics from memory_documents where project_id=$1', [s.p.project_id])).rows;
+  expect(documents).toHaveLength(2);
+  for (const { generation_metrics } of documents) expect(generation_metrics).toMatchObject({
+    prompt_version: 'v2', markdown_units: expect.any(Number), unit_method: expect.any(String),
+    generation_receipts: [{ usage: { prompt_tokens: 42, completion_tokens: 9 } }],
+  });
 });
