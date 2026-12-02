@@ -1,4 +1,4 @@
-import { memoryPartitionPrompt, memoryGenerationPrompt } from "./memory-prompts.js";
+import { configuredWikiPromptVersion, memoryPartitionPrompt, wikiPrompt, type WikiPromptVersion } from "./memory-prompts.js";
 import { memoryTool, validateMemoryDocument } from "./memory-output.js";
 import { configuredBudget, type RequestBudget } from './budget.js';
 import {
@@ -380,13 +380,13 @@ export async function extractEpisodes(
 export class CompatibleChatModel implements ChatModel {
   private readonly tokenBudget: RequestBudget;
   constructor(
-    private config: { baseUrl: string; key: string; model: string; maxOutputTokens: number },
+    private config: { baseUrl: string; key: string; model: string; maxOutputTokens: number; wikiPromptVersion?: WikiPromptVersion },
     budget?: RequestBudget,
   ) { this.tokenBudget = budget ?? configuredBudget(); }
 
   inputTokens(stage: 'stage1' | 'stage2', events: StoredEvent[], thread?: TaskThread, assignments: QueryAssignment[] = []) {
     const payload = stage === 'stage1' ? partitionPayload(events) : { task_thread: thread, query_assignments: assignments, candidate_events: inputView(events) };
-    const prompt = stage === 'stage1' ? memoryPartitionPrompt : memoryGenerationPrompt;
+    const prompt = stage === 'stage1' ? memoryPartitionPrompt : wikiPrompt(this.config.wikiPromptVersion);
     const tool = stage === 'stage1' ? partitionTool : memoryTool;
     return this.tokenBudget.count(JSON.stringify({ messages: [{ role: 'system', content: sourcePrompt(prompt) }, { role: 'user', content: JSON.stringify(payload) }], tools: [tool] })) + 2048;
   }
@@ -432,7 +432,7 @@ export class CompatibleChatModel implements ChatModel {
   }
 
   async memory(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[]) {
-    return this.ask<{ markdown: string }>({ task_thread: thread, query_assignments: assignments, candidate_events: inputView(events) }, memoryGenerationPrompt, memoryTool, value => { validateMemoryDocument(value); }, "high");
+    return this.ask<{ markdown: string }>({ task_thread: thread, query_assignments: assignments, candidate_events: inputView(events) }, wikiPrompt(this.config.wikiPromptVersion), memoryTool, value => { validateMemoryDocument(value); }, "high");
   }
 
   async select(thread: TaskThread, assignments: QueryAssignment[], events: StoredEvent[]) {
@@ -462,6 +462,6 @@ async function fetchModel(url: string, init: RequestInit): Promise<Response> {
 export function configuredModel(): ChatModel | undefined {
   const { MODEL_BASE_URL: baseUrl, MODEL_API_KEY: key, MODEL_NAME: model } = process.env;
   return baseUrl && key && model
-    ? new CompatibleChatModel({ baseUrl, key, model, maxOutputTokens: Number(process.env.MODEL_MAX_OUTPUT_TOKENS ?? 131072) })
+    ? new CompatibleChatModel({ baseUrl, key, model, maxOutputTokens: Number(process.env.MODEL_MAX_OUTPUT_TOKENS ?? 131072), wikiPromptVersion: configuredWikiPromptVersion() })
     : undefined;
 }
