@@ -5,6 +5,7 @@ import { snapshotEvents, type ExtractionRequest } from './snapshot.js';
 import { validatePartition, type ChatModel, type RecordUsage } from './model.js';
 import { validateMemoryDocument } from './memory-output.js';
 import { reviewWiki } from './wiki-review.js';
+import { enqueueFeynman } from './feynman.js';
 import { candidateEvents } from './candidates.js';
 import { configuredBudget, hardInput, pack, type RequestBudget } from './budget.js';
 export { candidateEvents, candidateGroups } from './candidates.js';
@@ -30,7 +31,7 @@ export class MemoryRunner {
   private readonly config: PipelineConfig;
   private readonly tokens: RequestBudget;
   constructor(private pool: Pool, private model: ChatModel | undefined, config?: Partial<PipelineConfig>, tokens?: RequestBudget,
-    private readonly experiments: { review?: boolean } = {}) {
+    private readonly experiments: { review?: boolean; feynman?: boolean } = {}) {
     this.config = { ...defaultPipelineConfig, ...config };
     this.tokens = tokens ?? configuredBudget();
     assert(Object.values(this.config).every(n => Number.isSafeInteger(n) && n > 0), 'invalid pipeline concurrency');
@@ -230,7 +231,9 @@ export class MemoryRunner {
           const ep = ref('ep');
           await c.query("insert into episodes(id,project_id,run_id,goal,chunk_id,thread_id,task_thread) values($1,$2,$3,$4,$5,$6,$7)", [ep, task.project_id, task.run_id, JSON.stringify({ description: task.task_thread.desired_outcome }), 'part-' + task.part_index, task.thread_id, JSON.stringify(task.task_thread)]);
           for (const [i, e] of events.entries()) await c.query('insert into episode_events(project_id,episode_id,event_id,ordinal) values($1,$2,$3,$4)', [task.project_id, ep, e.ref, i]);
-          await c.query('insert into memory_documents(id,project_id,run_id,thread_id,episode_id,markdown,part_index) values($1,$2,$3,$4,$5,$6,$7)', [ref('mem'), task.project_id, task.run_id, task.thread_id, ep, markdown.trim(), task.part_index]);
+          const wikiId = ref('mem');
+          await c.query('insert into memory_documents(id,project_id,run_id,thread_id,episode_id,markdown,part_index) values($1,$2,$3,$4,$5,$6,$7)', [wikiId, task.project_id, task.run_id, task.thread_id, ep, markdown, task.part_index]);
+          if (this.experiments.feynman) await enqueueFeynman(c, task.project_id, wikiId, markdown);
         }
         await c.query("update memory_tasks set status='completed',error=null where id=$1", [task.id]);
         await c.query('commit');

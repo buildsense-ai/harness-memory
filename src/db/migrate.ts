@@ -18,6 +18,7 @@ export async function migrate(pool: Pool) {
     await c.query(await readFile("src/db/migrations/011_episode_indexes.sql", "utf8"));
     await c.query(await readFile("src/db/migrations/012_ingestion_bots.sql", "utf8"));
     await c.query(await readFile("src/db/migrations/013_wiki_reviews.sql", "utf8"));
+    await c.query(await readFile("src/db/migrations/014_feynman_jobs.sql", "utf8"));
     await c.query("DROP INDEX IF EXISTS ingestion_episodes_read_run");
     await c.query("COMMIT");
   } catch (e) {

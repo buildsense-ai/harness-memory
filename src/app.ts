@@ -1,5 +1,6 @@
 import { searchMemories } from "./memories.js";
 import { MemoryRunner } from "./extraction/memory-runner.js";
+import { processFeynman, queueFeynmanReplay, readFeynmanCards } from './extraction/feynman.js';
 import { IngestionPlanner } from './ingestion-planner.js';
 import { registerManifest } from './ingestion/manifests.js';
 import { isObject } from './extraction/output.js';
@@ -41,7 +42,7 @@ export async function buildApp({
   model?: ChatModel;
   budget?: number;
   pipeline?: Partial<PipelineConfig>;
-  experiments?: { review?: boolean };
+  experiments?: { review?: boolean; feynman?: boolean; readCards?: boolean };
   botUploadProject?: string;
   catscoRead?: { token: string };
   identifyBot?: IdentifyBot;
@@ -54,8 +55,28 @@ export async function buildApp({
   const runner = new ExtractionRunner(pool, model, budget);
   const memory = new MemoryRunner(pool, model, pipeline, undefined, experiments);
   const planner = new IngestionPlanner(pool, memory, model);
-  app.addHook("onReady", async () => { await memory.initialize(); planner.start(); });
-  app.addHook("onClose", async () => { await planner.close(); await memory.close(); await runner.wait(); });
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let background: Promise<void> | undefined;
+  app.addHook('onReady', async () => {
+    await memory.initialize();
+    planner.start();
+    if (experiments.feynman && model?.experiment) {
+      timer = setInterval(() => {
+        if (background) return;
+        background = processFeynman(pool, model).then(() => {}).catch(error => {
+          app.log.error(error, 'Feynman worker failed');
+        }).finally(() => { background = undefined; });
+      }, 1000);
+      timer.unref();
+    }
+  });
+  app.addHook('onClose', async () => {
+    if (timer) clearInterval(timer);
+    await background;
+    await planner.close();
+    await memory.close();
+    await runner.wait();
+  });
   app.setErrorHandler((error, _request, reply) => {
     const e = error as Error & { statusCode?: number };
     const status = e.statusCode ?? 500;
@@ -127,6 +148,13 @@ export async function buildApp({
       api.get("/workbench/runs/:id/graph", async (r) => getWorkbenchGraph(pool, (r as any).projectId, (r.params as any).id, r.query as any));
       api.get("/workbench/runs/:id/events", async (r) => getWorkbenchRunEvents(pool, (r as any).projectId, (r.params as any).id, r.query as any));
       api.get("/memories/:id", async (r) => getMemoryDocument(pool, (r as any).projectId, (r.params as any).id));
+      if (experiments.readCards) api.get<{ Params: { id: string } }>('/memories/:id/feynman', async r => {
+        const project = (r as any).projectId;
+        await getMemoryDocument(pool, project, r.params.id);
+        return { wiki_id: r.params.id, feynman_cards: await readFeynmanCards(pool, project, r.params.id) };
+      });
+      if (experiments.feynman) api.post<{ Params: { id: string } }>('/memories/:id/feynman/replay', async r =>
+        queueFeynmanReplay(pool, (r as any).projectId, r.params.id));
       api.post("/read", async (r) =>
         readReference(pool, (r as any).projectId, r.body as any),
       );

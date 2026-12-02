@@ -11,7 +11,11 @@ await pool.query(
 const app = await buildApp({
   pool,
   model: configuredModel(),
-  experiments: { review: process.env.MEMORY_WIKI_REVIEW === 'true' },
+  experiments: {
+    review: process.env.MEMORY_WIKI_REVIEW === 'true',
+    feynman: process.env.MEMORY_FEYNMAN === 'true',
+    readCards: process.env.MEMORY_FEYNMAN_READ === 'true',
+  },
   botUploadProject: process.env.MEMORY_BOT_PROJECT_ID,
   catscoRead: process.env.MEMORY_CATSCO_READ_TOKEN ? {
     token: process.env.MEMORY_CATSCO_READ_TOKEN,
